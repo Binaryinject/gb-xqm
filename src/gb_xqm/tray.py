@@ -29,6 +29,27 @@ from gb_tunnel import (
 log = logging.getLogger(__name__)
 
 
+def build_restart_helper_argv(state_dir: Path, pid: int | None = None) -> list[str]:
+    """Build a hidden detached pythonw command that waits for `pid` to exit and restarts Bridge."""
+    pyw = state_dir / "install" / "venv" / "Scripts" / "pythonw.exe"
+    exe = str(pyw if pyw.is_file() else Path(sys.executable))
+    target_pid = os.getpid() if pid is None else int(pid)
+    script = (
+        "import ctypes, subprocess, time; "
+        f"pid={target_pid}; "
+        "k=getattr(ctypes, 'windll', None); "
+        "h=(k.kernel32.OpenProcess(0x00100000, False, pid) if k else 0); "
+        "(k.kernel32.WaitForSingleObject(h, 10000) if h else time.sleep(1.5)); "
+        "(k.kernel32.CloseHandle(h) if h else None); "
+        "time.sleep(0.3); "
+        "subprocess.Popen("
+        f"[{exe!r}, '-I', '-m', 'gemini_bridge.cli', 'app', '--start-hidden'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=0x08000000 | 0x00000008)"
+    )
+    return [exe, "-I", "-c", script]
+
+
 def _load_tray_icon():
     from PIL import Image, ImageDraw
 
@@ -363,6 +384,31 @@ class BridgeTray:
         except Exception:
             pass
 
+    def _restart_bridge(self) -> None:
+        from .common import hidden_startupinfo
+        try:
+            argv = build_restart_helper_argv(self.state_dir, os.getpid())
+            subprocess.Popen(
+                argv,
+                cwd=str(self.state_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                startupinfo=hidden_startupinfo(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0),
+                close_fds=True,
+            )
+        except Exception:
+            log.warning("Failed spawning Gemini Bridge restart helper", exc_info=True)
+            icon = self.icon
+            if icon is not None and hasattr(icon, "notify"):
+                try:
+                    icon.notify("启动重启辅助进程失败，请查看日志。", "重启 Gemini Bridge")
+                except Exception:
+                    pass
+            return
+        self._quit_bridge()
+
     def _quit_bridge(self) -> None:
         self.stop()
         if self.on_quit:
@@ -468,6 +514,7 @@ class BridgeTray:
             ),
             pystray.MenuItem("打开 Bridge 数据目录", lambda _i, _m: _open_folder(self.state_dir)),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("重启 Gemini Bridge", lambda _i, _m: self._restart_bridge()),
             pystray.MenuItem("退出 Gemini Bridge", lambda _i, _m: self._quit_bridge()),
         )
 
