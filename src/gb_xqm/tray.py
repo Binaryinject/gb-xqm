@@ -18,58 +18,15 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from gb_tunnel import (
+    WINDOW_WATCH_MUTEX,
+    format_check_outcome as _format_check_outcome,
+    format_watcher_status_label,
+    is_window_watcher_running,
+    watcher_script_path,
+)
+
 log = logging.getLogger(__name__)
-
-WINDOW_WATCH_MUTEX = "Local\\GeminiBridgePipiWindowWatch"
-_SYNCHRONIZE = 0x00100000
-
-
-def watcher_script_path(state_dir: Path) -> Path:
-    return state_dir / "pipi-tunnel" / "watch_gemini_window.pyw"
-
-
-def is_window_watcher_running() -> bool:
-    """Zero-overhead Win32 named mutex check for watch_gemini_window.pyw."""
-    if sys.platform != "win32":
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
-        kernel32.OpenMutexW.restype = wintypes.HANDLE
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-        handle = kernel32.OpenMutexW(_SYNCHRONIZE, False, WINDOW_WATCH_MUTEX)
-        if not handle:
-            return False
-        kernel32.CloseHandle(handle)
-        return True
-    except Exception:
-        return False
-
-
-def format_watcher_status_label(installed: bool, running: bool, last_check: str | None = None) -> str:
-    if not installed:
-        return "窗口监听: 未安装"
-    base = f"窗口监听: {'运行中' if running else '未启动'}"
-    return f"{base}  ·  {last_check}" if last_check else base
-
-
-def _format_check_outcome(line: str) -> str:
-    raw = (line or "").strip()
-    if raw.startswith("healthy:"):
-        return "链路正常"
-    if raw.startswith("would_recover:"):
-        return "检测到待恢复"
-    if raw.startswith("timeout:"):
-        return "探测超时(已保留进程)"
-    if raw.startswith("skipped:"):
-        return "已跳过"
-    if raw.startswith("recovered:"):
-        return "已恢复"
-    return "检测异常"
 
 
 def _load_tray_icon():
