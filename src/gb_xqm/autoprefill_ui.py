@@ -1,24 +1,30 @@
-"""Zero-patch UI hook wiring `gb_core.AutoPrefillPolicy` to Gemini Bridge's toolbar.
+"""Zero-patch UI hook wiring `gb_core.AutoPrefillPolicy` to Gemini Bridge.
 
-Patches `gemini_bridge.desktop_toolbar.ToolbarApi.{connector_state,set_connector}`
-idempotently without modifying upstream Gemini Bridge source files:
-- Recognizes already-bound chats via:
-  1) `set_connector(..., True)` clicks,
-  2) `state["sent"]` from Bridge's toolbar check,
-  3) `session.ticket` (`lookupOnly=True`) so long chats whose ticket message
-     is scrolled out of the DOM are still recognized automatically, and
-  4) persistent `%LOCALAPPDATA%\\GeminiBridge\\gb-xqm-bound-chats.json`.
-- Checks `desktop_connector._Editor(hwnd).blank()` so Quill's localized empty
-  placeholder text (e.g. `"接着提问\\n"`) is treated as empty `""`.
-- Calls `desktop_connector.set_connector(hwnd, name, True)` to insert the real
-  `@Gemini Bridge` mention chip cleanly, with a cooldown and clear-suppression.
+Supports both UI surfaces without modifying upstream Gemini Bridge source files:
+1) WebView/toolbar mode: hooks `desktop_toolbar.ToolbarApi.{connector_state,set_connector}`.
+2) Native Dynamic Island mode (`nativeIsland=true`): hooks
+   `desktop_island.DesktopIsland.track_sidebar` and runs a gentle background
+   poll thread (0.8s) off the 10Hz layout loop so island animation never jitters.
+
+Recognizes already-bound chats via:
+- `set_connector(..., True)` clicks (toolbar mode),
+- `state["sent"]` from Bridge's connector check,
+- `session.ticket` (`lookupOnly=True`, toolbar mode) or read-only
+  `SELECT 1 FROM chat_sessions WHERE chat_path = ? LIMIT 1` on `control.sqlite3`
+  (native island mode; never reads tokens/credentials), and
+- persistent `%LOCALAPPDATA%\\GeminiBridge\\gb-xqm-bound-chats.json`.
+
+Checks `desktop_connector._Editor(hwnd).blank()` so Quill's localized empty
+placeholder text (e.g. `"接着提问\\n"`) is treated as empty `""`.
 """
 
 from __future__ import annotations
 
 import json
+from contextlib import closing
 import logging
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -29,11 +35,17 @@ from gb_core import DEFAULT_PREFILL_TEXT, AutoPrefillPolicy
 log = logging.getLogger(__name__)
 
 AUTO_PREFILL_ENV = "GB_XQM_AUTO_PREFILL"
+DEFAULT_CONNECTOR_NAME = "Gemini Bridge"
+
 _STATE_PATCH_ATTR = "_gb_xqm_autoprefill_wrapped"
 _ORIG_STATE_ATTR = "_gb_xqm_orig_connector_state"
 _ORIG_SET_ATTR = "_gb_xqm_orig_set_connector"
+_ISLAND_PATCH_ATTR = "_gb_xqm_island_autoprefill_wrapped"
+_ORIG_ISLAND_TRACK_ATTR = "_gb_xqm_orig_track_sidebar"
+
 _PREFILL_COOLDOWN_SECONDS = 1.5
 _LOOKUP_CACHE_TTL_SECONDS = 15.0
+_ISLAND_POLL_SECONDS = 0.8
 
 _POLICY = AutoPrefillPolicy(enabled=True, prefill_text=DEFAULT_PREFILL_TEXT)
 _OVERRIDE: bool | None = None
@@ -41,6 +53,7 @@ _META_LOCK = threading.Lock()
 _LAST_ACTIVE_TEXT: dict[str, str] = {}
 _LAST_PREFILL_AT: dict[str, float] = {}
 _LOOKUP_CHECKED_AT: dict[str, float] = {}
+_DB_CHECKED_AT: dict[str, float] = {}
 _PERSISTED_PATHS: set[str] = set()
 _STORE_LOADED = False
 
@@ -183,15 +196,120 @@ def _lookup_bound_ticket(host: Any, cid: str | None, chat_path: str) -> bool:
         return False
 
 
-def install_autoprefill_patch() -> bool:
-    """Idempotently hook `ToolbarApi.connector_state` and `ToolbarApi.set_connector`."""
-    _load_bound_store()
-    if os.name != "nt":
+def _db_has_bound_chat(data_dir: Path | None, chat_path: str) -> bool:
+    """Read-only existence check on `control.sqlite3` `chat_sessions` (never reads tokens)."""
+    if data_dir is None or not chat_path:
         return False
+    now = time.monotonic()
+    with _META_LOCK:
+        last = _DB_CHECKED_AT.get(chat_path, 0.0)
+        if now - last < _LOOKUP_CACHE_TTL_SECONDS:
+            return False
+        _DB_CHECKED_AT[chat_path] = now
+    db_path = Path(data_dir) / "control.sqlite3"
+    if not db_path.is_file():
+        return False
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM chat_sessions WHERE chat_path = ? LIMIT 1",
+                (chat_path,),
+            ).fetchone()
+            return row is not None
+    except Exception:
+        log.debug("Failed read-only bound-chat check on control.sqlite3", exc_info=True)
+        return False
+
+
+def _maybe_prefill_hwnd(
+    dc: Any,
+    hwnd: int,
+    name: str,
+    path: str,
+    *,
+    active: bool,
+) -> bool:
+    """Evaluate policy for `hwnd`/`path` and insert connector chip when appropriate."""
+    editor_text = _read_editor_text(dc, hwnd)
+    if editor_text is None:
+        return False
+
+    if _infer_send_transition(path, editor_text, active):
+        _POLICY.mark_sent(path)
+
+    if active:
+        _POLICY.observe(path, editor_text)
+        return False
+
+    decision = _POLICY.observe(path, editor_text)
+    if decision.should_prefill and _can_attempt_prefill(path):
+        res = dc.set_connector(hwnd, name, True)
+        if isinstance(res, dict) and res.get("active"):
+            log.info("Auto-prefilled %r for bound chat %s", name, path)
+            return True
+    return False
+
+
+def _should_poll_island(island: Any) -> bool:
+    """Run island poller only in native island mode (or when WebView toolbar is absent/failed)."""
+    if getattr(island, "demo", False) or not getattr(island, "enabled", True):
+        return False
+    if getattr(island, "native_island", False):
+        return True
+    toolbar = getattr(island, "toolbar", None)
+    return toolbar is None or bool(getattr(toolbar, "failed", False))
+
+
+def _poll_island_once(
+    island: Any,
+    dc: Any,
+    chat_path_re: Any,
+    *,
+    connector_name: str = DEFAULT_CONNECTOR_NAME,
+) -> bool:
+    """Single poll iteration for native Dynamic Island mode. Returns True if prefilled."""
+    if not autoprefill_enabled() or not _should_poll_island(island):
+        return False
+    target = getattr(island, "layout_target", None)
+    if not target:
+        return False
+    hwnd = target[0]
+    if not hwnd:
+        return False
+
+    state = dc.connector_state(hwnd, connector_name)
+    if not isinstance(state, dict):
+        return False
+    path = str(state.get("chatPath") or "")
+    if not (path and chat_path_re is not None and chat_path_re.fullmatch(path)):
+        return False
+
+    if state.get("sent"):
+        _bind_and_persist(path)
+    elif not _POLICY.is_bound(path):
+        island_path = getattr(island, "path", None)
+        data_dir = Path(island_path).parent if island_path is not None else None
+        if _db_has_bound_chat(data_dir, path):
+            _bind_and_persist(path)
+
+    if not _POLICY.is_bound(path) or not state.get("available"):
+        return False
+
+    return _maybe_prefill_hwnd(
+        dc,
+        hwnd,
+        connector_name,
+        path,
+        active=bool(state.get("active")),
+    )
+
+
+def _install_toolbar_hook() -> bool:
     try:
         from gemini_bridge import desktop_toolbar
     except Exception:
-        log.debug("gemini_bridge.desktop_toolbar unavailable; skipping auto-prefill patch.")
+        log.debug("gemini_bridge.desktop_toolbar unavailable; skipping toolbar hook.")
         return False
 
     api_cls = getattr(desktop_toolbar, "ToolbarApi", None)
@@ -249,24 +367,8 @@ def install_autoprefill_patch() -> bool:
 
             from gemini_bridge import desktop_connector as dc
 
-            editor_text = _read_editor_text(dc, hwnd)
-            if editor_text is None:
-                return state
-
-            active = bool(state.get("active"))
-            if _infer_send_transition(path, editor_text, active):
-                _POLICY.mark_sent(path)
-
-            if active:
-                _POLICY.observe(path, editor_text)
-                return state
-
-            decision = _POLICY.observe(path, editor_text)
-            if decision.should_prefill and _can_attempt_prefill(path):
-                res = dc.set_connector(hwnd, name, True)
-                if isinstance(res, dict) and res.get("active"):
-                    state["active"] = True
-                    log.info("Auto-prefilled %r for bound chat %s", name, path)
+            if _maybe_prefill_hwnd(dc, hwnd, name, path, active=bool(state.get("active"))):
+                state["active"] = True
         except Exception:
             log.debug("auto-prefill connector_state hook error", exc_info=True)
         return state
@@ -276,28 +378,103 @@ def install_autoprefill_patch() -> bool:
     setattr(_wrapped_set_connector, _ORIG_SET_ATTR, orig_set)
     api_cls.connector_state = _wrapped_connector_state
     api_cls.set_connector = _wrapped_set_connector
-    log.info("Installed gb-xqm auto-prefill hook for bound Gemini Bridge chats.")
+    log.info("Installed gb-xqm auto-prefill hook for ToolbarApi.")
     return True
 
 
+def _install_island_hook() -> bool:
+    try:
+        from gemini_bridge import control_store, desktop_island
+    except Exception:
+        log.debug("gemini_bridge.desktop_island unavailable; skipping island hook.")
+        return False
+
+    island_cls = getattr(desktop_island, "DesktopIsland", None)
+    if island_cls is None:
+        return False
+    current_track = getattr(island_cls, "track_sidebar", None)
+    if current_track is None:
+        return False
+    if getattr(current_track, _ISLAND_PATCH_ATTR, False):
+        return True
+
+    orig_track = current_track
+    chat_path_re = getattr(control_store, "CHAT_PATH", None)
+
+    def _island_autoprefill_loop(island: Any) -> None:
+        stopped = getattr(island, "stopped", None)
+        try:
+            from gemini_bridge import desktop_connector as dc
+        except Exception:
+            log.debug("desktop_connector unavailable; native island auto-prefill stopped.")
+            return
+        while stopped is not None and not stopped.wait(_ISLAND_POLL_SECONDS):
+            try:
+                _poll_island_once(island, dc, chat_path_re)
+            except Exception:
+                log.debug("native island auto-prefill poll error", exc_info=True)
+
+    def _wrapped_track_sidebar(self):
+        if not getattr(self, "demo", False) and not getattr(self, "_gb_xqm_prefill_started", False):
+            setattr(self, "_gb_xqm_prefill_started", True)
+            worker = threading.Thread(
+                target=_island_autoprefill_loop,
+                args=(self,),
+                name="gb-xqm-island-autoprefill",
+                daemon=True,
+            )
+            worker.start()
+            log.info("Started gb-xqm auto-prefill poller for native Dynamic Island mode.")
+        return orig_track(self)
+
+    setattr(_wrapped_track_sidebar, _ISLAND_PATCH_ATTR, True)
+    setattr(_wrapped_track_sidebar, _ORIG_ISLAND_TRACK_ATTR, orig_track)
+    island_cls.track_sidebar = _wrapped_track_sidebar
+    log.info("Installed gb-xqm auto-prefill hook for DesktopIsland.")
+    return True
+
+
+def install_autoprefill_patch() -> bool:
+    """Idempotently hook both ToolbarApi and DesktopIsland (native Dynamic Island)."""
+    _load_bound_store()
+    if os.name != "nt":
+        return False
+    toolbar_ok = _install_toolbar_hook()
+    island_ok = _install_island_hook()
+    return toolbar_ok or island_ok
+
+
 def uninstall_autoprefill_patch() -> bool:
-    """Restore original `ToolbarApi.connector_state` and `ToolbarApi.set_connector`."""
+    """Restore original `ToolbarApi` and `DesktopIsland` methods."""
     restored = False
     try:
         from gemini_bridge import desktop_toolbar
+
         api_cls = getattr(desktop_toolbar, "ToolbarApi", None)
-        if api_cls is None:
-            return False
-        cur_state = getattr(api_cls, "connector_state", None)
-        orig_state = getattr(cur_state, _ORIG_STATE_ATTR, None)
-        if orig_state is not None:
-            api_cls.connector_state = orig_state
-            restored = True
-        cur_set = getattr(api_cls, "set_connector", None)
-        orig_set = getattr(cur_set, _ORIG_SET_ATTR, None)
-        if orig_set is not None:
-            api_cls.set_connector = orig_set
-            restored = True
+        if api_cls is not None:
+            cur_state = getattr(api_cls, "connector_state", None)
+            orig_state = getattr(cur_state, _ORIG_STATE_ATTR, None)
+            if orig_state is not None:
+                api_cls.connector_state = orig_state
+                restored = True
+            cur_set = getattr(api_cls, "set_connector", None)
+            orig_set = getattr(cur_set, _ORIG_SET_ATTR, None)
+            if orig_set is not None:
+                api_cls.set_connector = orig_set
+                restored = True
+    except Exception:
+        pass
+
+    try:
+        from gemini_bridge import desktop_island
+
+        island_cls = getattr(desktop_island, "DesktopIsland", None)
+        if island_cls is not None:
+            cur_track = getattr(island_cls, "track_sidebar", None)
+            orig_track = getattr(cur_track, _ORIG_ISLAND_TRACK_ATTR, None)
+            if orig_track is not None:
+                island_cls.track_sidebar = orig_track
+                restored = True
     except Exception:
         pass
     return restored

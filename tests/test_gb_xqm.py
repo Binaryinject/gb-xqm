@@ -503,5 +503,73 @@ class TestGbXqm(unittest.TestCase):
             self.assertTrue(uninstall_autoprefill_patch())
 
 
+
+    def test_native_island_autoprefill_poll_and_db_lookup(self):
+        import re
+        import sqlite3
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest.mock import patch
+        import gb_xqm.autoprefill_ui as ap
+
+        class FakeIsland:
+            def __init__(self, path, *, native_island=True, toolbar=None, demo=False, enabled=True, hwnd=123):
+                self.path = path
+                self.native_island = native_island
+                self.toolbar = toolbar
+                self.demo = demo
+                self.enabled = enabled
+                self.layout_target = (hwnd, 1, 1.0)
+
+        self.assertTrue(ap._should_poll_island(FakeIsland(Path("."), native_island=True, toolbar=object())))
+        self.assertTrue(ap._should_poll_island(FakeIsland(Path("."), native_island=False, toolbar=None)))
+        self.assertFalse(ap._should_poll_island(FakeIsland(Path("."), native_island=False, toolbar=types.SimpleNamespace(failed=False))))
+        self.assertFalse(ap._should_poll_island(FakeIsland(Path("."), native_island=True, demo=True)))
+
+        with tempfile.TemporaryDirectory() as td:
+            db_dir = Path(td)
+            db_path = db_dir / "control.sqlite3"
+            import contextlib
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.execute(
+                    "CREATE TABLE chat_sessions(cid TEXT NOT NULL, chat_path TEXT NOT NULL, token TEXT NOT NULL UNIQUE)"
+                )
+                conn.execute(
+                    "INSERT INTO chat_sessions(cid, chat_path, token) VALUES ('c1', '/app/islandtest1', 'tok_dummy')"
+                )
+                conn.commit()
+            ap._DB_CHECKED_AT.clear()
+            self.assertTrue(ap._db_has_bound_chat(db_dir, "/app/islandtest1"))
+            self.assertFalse(ap._db_has_bound_chat(db_dir, "/app/notbound"))
+
+            calls = []
+
+            class FakeEditor:
+                def __init__(self, hwnd):
+                    self.hwnd = hwnd
+                def blank(self):
+                    return True
+                def read(self):
+                    return "接着提问\n"
+
+            fake_dc = types.SimpleNamespace(
+                _lock=__import__('threading').Lock(),
+                _Editor=FakeEditor,
+                connector_state=lambda hwnd, name: {"available": True, "active": False, "sent": False, "chatPath": "/app/islandtest1"},
+                set_connector=lambda hwnd, name, active: (calls.append((hwnd, name, active)) or {"active": True}),
+            )
+            island = FakeIsland(db_dir / "island.json", native_island=True, hwnd=777)
+            ap._DB_CHECKED_AT.clear()
+            ap._LAST_PREFILL_AT.clear()
+            ap._POLICY.unbind_chat("/app/islandtest1")
+            with patch.object(ap, "_save_bound_store_locked", lambda: None):
+                ok = ap._poll_island_once(island, fake_dc, re.compile(r"/app/[a-z0-9]+"))
+            self.assertTrue(ok)
+            self.assertEqual(calls, [(777, "Gemini Bridge", True)])
+            ap._POLICY.unbind_chat("/app/islandtest1")
+            ap._PERSISTED_PATHS.discard("/app/islandtest1")
+
+
 if __name__ == "__main__":
     unittest.main()
