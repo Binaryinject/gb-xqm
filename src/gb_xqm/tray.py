@@ -360,6 +360,14 @@ class BridgeTray:
             except Exception:
                 pass
 
+    def _autoprefill_enabled(self) -> bool:
+        from .autoprefill_ui import autoprefill_enabled
+        return autoprefill_enabled()
+
+    def _toggle_autoprefill(self) -> None:
+        from .autoprefill_ui import autoprefill_enabled, set_autoprefill_override
+        set_autoprefill_override(not autoprefill_enabled())
+
     def _refresh_quota_now(self) -> None:
         if not self.hud:
             return
@@ -506,6 +514,11 @@ class BridgeTray:
             pystray.MenuItem(
                 "重置 PowerShell 会话",
                 lambda _i, _m: self._reset_ps_pool(),
+            ),
+            pystray.MenuItem(
+                "已绑定对话自动预填 @Gemini Bridge",
+                lambda _i, _m: self._toggle_autoprefill(),
+                checked=lambda _i: self._autoprefill_enabled(),
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(

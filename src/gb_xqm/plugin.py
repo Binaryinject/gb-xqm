@@ -24,6 +24,7 @@ from .outline import batch_outline_impl, batch_read_ranges_impl, code_outline_im
 from .project_qa import batch_verify_impl, project_index_impl, project_lint_impl
 from .quota_hud import ensure_quota_hud, load_quota_state, quota_summary
 from .search import batch_search_impl, unity_search_impl
+from .autoprefill_ui import install_autoprefill_patch
 from .silent_exec import install_silent_command_patch, prewarm_pool
 from .svn_tools import svn_commit_safe_impl, svn_read_impl
 from .tray import ensure_tray
@@ -83,6 +84,10 @@ def _register_read_tools(ctx) -> None:
 
     try:
         install_silent_command_patch()
+    except Exception:
+        pass
+    try:
+        install_autoprefill_patch()
     except Exception:
         pass
 

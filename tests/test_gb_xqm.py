@@ -473,6 +473,35 @@ class TestGbXqm(unittest.TestCase):
         self.assertTrue(is_transport_error(RuntimeError("MCP server 'x' closed stdout.")))
         self.assertFalse(is_transport_error(ValueError("bad args")))
 
+    def test_autoprefill_ui_hook_and_send_inference(self):
+        import os
+        from gb_xqm.autoprefill_ui import (
+            _infer_send_transition,
+            autoprefill_status,
+            install_autoprefill_patch,
+            set_autoprefill_override,
+            uninstall_autoprefill_patch,
+        )
+
+        # Sending a message with text longer than just the tag triggers True.
+        self.assertFalse(_infer_send_transition("/app/abc", "@Gemini Bridge 帮我测一下", True))
+        self.assertTrue(_infer_send_transition("/app/abc", "", False))
+
+        # Clearing just the prefilled tag does NOT count as a send.
+        self.assertFalse(_infer_send_transition("/app/def", "@Gemini Bridge", True))
+        self.assertFalse(_infer_send_transition("/app/def", "", False))
+
+        set_autoprefill_override(False)
+        self.assertFalse(autoprefill_status()["enabled"])
+        set_autoprefill_override(True)
+        self.assertTrue(autoprefill_status()["enabled"])
+        set_autoprefill_override(None)
+
+        if os.name == "nt":
+            self.assertTrue(install_autoprefill_patch())
+            self.assertTrue(install_autoprefill_patch())
+            self.assertTrue(uninstall_autoprefill_patch())
+
 
 if __name__ == "__main__":
     unittest.main()
