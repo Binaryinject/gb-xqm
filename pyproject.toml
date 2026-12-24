@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gb-xqm"
+version = "0.1.0"
+description = "Zero-patch Gemini Bridge plugin suite optimized for Unity + SVN workspaces (ProjectXQM)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.entry-points."gemini_bridge.plugins"]
+gb-xqm = "gb_xqm:READ_PLUGIN"
+gb-xqm-exec = "gb_xqm:EXEC_PLUGIN"
+
+[tool.setuptools.packages.find]
+where = ["src"]
