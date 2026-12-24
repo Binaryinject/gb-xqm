@@ -77,7 +77,11 @@ def _infer_send_transition(path: str, current_text: str, active: bool) -> bool:
 def _read_editor_text(dc: Any, hwnd: int) -> str | None:
     try:
         with dc._lock:
-            return str(dc._Editor(hwnd).read() or "")
+            ed = dc._Editor(hwnd)
+            # Quill exposes localized placeholder text (e.g. "接着提问") as Value even when empty.
+            if ed.blank():
+                return ""
+            return str(ed.read() or "")
     except Exception:
         return None
 
@@ -170,6 +174,7 @@ def install_autoprefill_patch() -> bool:
                 res = dc.set_connector(hwnd, name, True)
                 if isinstance(res, dict) and res.get("active"):
                     state["active"] = True
+                    log.info("Auto-prefilled %r for bound chat %s", name, path)
         except Exception:
             log.debug("auto-prefill connector_state hook error", exc_info=True)
         return state
