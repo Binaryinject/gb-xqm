@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ log = logging.getLogger(__name__)
 SILENT_EXEC_ENV = "GB_XQM_SILENT_EXEC"
 PERSISTENT_PS_ENV = "GB_XQM_PERSISTENT_PS"
 MAX_IDLE_WORKERS = 2
+IDLE_TTL_SECONDS = 600.0
 LOG_LIMIT = 64_000
 
 _PATCH_ATTR = "_gb_xqm_silent_wrapped"
@@ -86,10 +88,12 @@ def set_persistent_override(enabled: bool | None) -> None:
 
 
 def pool_status() -> dict[str, Any]:
+    _POOL._prune_expired()
     return {
         "enabled": persistent_ps_enabled(),
         "idle": len(_POOL._idle),
         "max_idle": MAX_IDLE_WORKERS,
+        "idle_ttl_seconds": IDLE_TTL_SECONDS,
     }
 
 
@@ -321,6 +325,7 @@ class _PersistentWorker:
         self.job_handle = job_handle
         self.loop = loop
         self.closed = False
+        self.last_used = time.monotonic()
 
     def is_alive(self) -> bool:
         return (
@@ -366,21 +371,41 @@ class _PersistentWorker:
 class _PersistentPool:
     """Per-event-loop pool of warm hidden PowerShell 5.1 workers."""
 
-    def __init__(self) -> None:
+    def __init__(self, idle_ttl_seconds: float = IDLE_TTL_SECONDS) -> None:
         self._idle: list[_PersistentWorker] = []
+        self.idle_ttl_seconds = idle_ttl_seconds
+
+    def _prune_expired(self, now: float | None = None) -> int:
+        if self.idle_ttl_seconds <= 0 or not self._idle:
+            return 0
+        current = time.monotonic() if now is None else now
+        kept: list[_PersistentWorker] = []
+        closed = 0
+        for worker in self._idle:
+            if current - worker.last_used >= self.idle_ttl_seconds:
+                worker.close()
+                closed += 1
+            else:
+                kept.append(worker)
+        self._idle = kept
+        return closed
 
     def acquire_idle(self) -> _PersistentWorker | None:
+        self._prune_expired()
         while self._idle:
             worker = self._idle.pop()
             if worker.is_alive():
+                worker.last_used = time.monotonic()
                 return worker
             worker.close()
         return None
 
     def release(self, worker: _PersistentWorker) -> None:
+        self._prune_expired()
         if not worker.is_alive():
             worker.close()
             return
+        worker.last_used = time.monotonic()
         if len(self._idle) >= MAX_IDLE_WORKERS:
             worker.close()
             return

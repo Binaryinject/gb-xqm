@@ -211,9 +211,18 @@ class _StdioMcpSession:
             return self.tools_cache
 
     def call_tool(self, name: str, arguments: dict[str, Any], timeout: float = 45.0) -> Any:
+        from gb_core.mcp_client import is_transport_error
+
         with self.lock:
-            self._start()
-            return self._rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+            for attempt in range(2):
+                self._start()
+                try:
+                    return self._rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+                except Exception as exc:
+                    if attempt == 0 and is_transport_error(exc):
+                        self.close()
+                        continue
+                    raise
 
     def close(self) -> None:
         proc = self.proc

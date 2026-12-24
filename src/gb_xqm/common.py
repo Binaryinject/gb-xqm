@@ -59,24 +59,22 @@ BINARY_EXTS: tuple[str, ...] = (
 )
 
 
+from gb_core.win_proc import build_env as _core_build_env
+from gb_core.win_proc import hidden_startupinfo as _core_hidden_startupinfo
+from gb_core.win_proc import win_creationflags as _core_win_creationflags
+
+
 def _win_creationflags() -> int:
-    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    return _core_win_creationflags()
 
 
 def hidden_startupinfo() -> subprocess.STARTUPINFO | None:
     """Return STARTUPINFO with STARTF_USESHOWWINDOW + SW_HIDE on Windows."""
-    if os.name != "nt":
-        return None
-    si = subprocess.STARTUPINFO()
-    si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
-    si.wShowWindow = 0  # SW_HIDE
-    return si
+    return _core_hidden_startupinfo()
 
 
 def build_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
-    return env
+    return _core_build_env()
 
 
 def _first_existing(candidates: Iterable[str | Path | None]) -> str | None:

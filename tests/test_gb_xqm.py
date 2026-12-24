@@ -10,6 +10,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from gb_core import (
+    detect_project_profile,
+    extract_generic_symbols,
+    ignore_globs_for_profile,
+)
+from gb_core.mcp_client import is_transport_error
 from gb_xqm import EXEC_PLUGIN, READ_PLUGIN
 from gb_xqm.ai_env import CODEBASE_MEMORY_READ_TOOLS, LUBAN_READ_TOOLS, xqm_env_status_impl, xqm_skill_impl
 from gb_xqm.common import parse_extension_glob
@@ -374,6 +380,98 @@ class TestGbXqm(unittest.TestCase):
         self.assertFalse(_is_compile_finished(1, {"compiling": False}))
         self.assertFalse(_is_compile_finished(0, "Compiling scripts; 0 errors so far"))
         self.assertTrue(_is_compile_finished(0, "Script compilation completed"))
+
+    def test_gb_core_profile_and_ignores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / "package.json").write_text("{}", encoding="utf-8")
+            (root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            (root / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+            (root / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+            profiles = detect_project_profile(root)
+            self.assertEqual(profiles, {"git", "node", "python", "rust", "go"})
+            globs = ignore_globs_for_profile(profiles)
+            self.assertIn("!dist/**", globs)
+            self.assertIn("!.next/**", globs)
+            self.assertIn("!.venv/**", globs)
+            self.assertIn("!target/**", globs)
+            self.assertIn("!vendor/**", globs)
+
+    def test_gb_core_outline_langs_and_integration(self):
+        py_syms = extract_generic_symbols(".py", [
+            "class Greeter:",
+            "    async def hello(self, name):",
+            "        return name",
+        ])
+        self.assertEqual([(s["kind"], s["name"]) for s in py_syms], [("class", "Greeter"), ("def", "hello")])
+
+        ts_syms = extract_generic_symbols(".ts", [
+            "export interface User { id: string }",
+            "export type Role = 'admin' | 'user'",
+            "export const formatUser = (u: User) => u.id",
+            "export function greet(u: User) {}",
+        ])
+        self.assertEqual(
+            [(s["kind"], s["name"]) for s in ts_syms],
+            [("interface", "User"), ("type", "Role"), ("function", "formatUser"), ("function", "greet")],
+        )
+
+        go_syms = extract_generic_symbols(".go", [
+            "package main",
+            "type Server struct{}",
+            "func (s *Server) Start() error { return nil }",
+            "func main() {}",
+        ])
+        self.assertEqual(
+            [(s["kind"], s["name"]) for s in go_syms],
+            [("package", "main"), ("type", "Server"), ("method", "Start"), ("func", "main")],
+        )
+
+        rs_syms = extract_generic_symbols(".rs", [
+            "pub struct Engine {}",
+            "pub trait Runner {}",
+            "impl Runner for Engine {",
+            "    pub async fn run(&self) {}",
+        ])
+        self.assertEqual(
+            [(s["kind"], s["name"]) for s in rs_syms],
+            [("struct", "Engine"), ("trait", "Runner"), ("impl", "Runner for Engine"), ("fn", "run")],
+        )
+
+        py_file = self.root / "sample.py"
+        py_file.write_text("class Demo:\n    def ping(self):\n        pass\n", encoding="utf-8")
+        out = code_outline_impl(self.projects, path="sample.py")
+        self.assertEqual(out["symbol_count"], 2)
+        self.assertEqual(out["symbols"][0]["name"], "Demo")
+
+    def test_persistent_pool_idle_ttl_and_transport_error(self):
+        from gb_xqm.silent_exec import _PersistentPool
+
+        class _FakeWorker:
+            def __init__(self, last_used: float):
+                self.last_used = last_used
+                self.closed = False
+
+            def is_alive(self) -> bool:
+                return not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+        pool = _PersistentPool(idle_ttl_seconds=10.0)
+        old_w = _FakeWorker(last_used=100.0)
+        new_w = _FakeWorker(last_used=108.0)
+        pool._idle = [old_w, new_w]
+        pruned = pool._prune_expired(now=112.0)
+        self.assertEqual(pruned, 1)
+        self.assertTrue(old_w.closed)
+        self.assertFalse(new_w.closed)
+        self.assertEqual(pool._idle, [new_w])
+
+        self.assertTrue(is_transport_error(BrokenPipeError("pipe")))
+        self.assertTrue(is_transport_error(RuntimeError("MCP server 'x' closed stdout.")))
+        self.assertFalse(is_transport_error(ValueError("bad args")))
 
 
 if __name__ == "__main__":

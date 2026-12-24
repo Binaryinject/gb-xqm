@@ -7,6 +7,8 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from gb_core.outline_langs import SUPPORTED_GENERIC_EXTS, extract_generic_symbols
+
 from .common import MAX_OUTPUT_CHARS, resolve_inside, truncate_text
 
 _CS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -87,8 +89,11 @@ def code_outline_impl(
                 # Find approximate line number
                 ln = next((idx for idx, raw in enumerate(lines, 1) if f'"{k}"' in raw), 1)
                 symbols.append({"line": ln, "kind": "key", "name": k, "signature": f"{k}: {summary}"})
+    elif ext in SUPPORTED_GENERIC_EXTS:
+        symbols = extract_generic_symbols(ext, lines, max_symbols=max_symbols)
     else:
-        raise ValueError(f"Unsupported extension for code_outline: {ext!r}. Supported: .cs, .shader, .hlsl, .cginc, .compute, .md, .json, .asmdef, .asmref")
+        supported = ", ".join(sorted({".cs", ".shader", ".hlsl", ".cginc", ".compute", ".md", ".json", ".asmdef", ".asmref", *SUPPORTED_GENERIC_EXTS}))
+        raise ValueError(f"Unsupported extension for code_outline: {ext!r}. Supported: {supported}")
 
     return {
         "checkout": str(checkout),
