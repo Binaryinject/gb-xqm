@@ -2,19 +2,26 @@
 
 Patches `gemini_bridge.desktop_toolbar.ToolbarApi.{connector_state,set_connector}`
 idempotently without modifying upstream Gemini Bridge source files:
-- Only chats already bound to Bridge (`set_connector(..., True)` or `state["sent"]`)
-  are eligible for auto-prefill.
-- Uses `desktop_connector._Editor(hwnd).read()` to verify the input box is empty
-  before calling `desktop_connector.set_connector(hwnd, name, True)`.
-- Never overwrites user text and backs off if the user clears the prefilled tag.
+- Recognizes already-bound chats via:
+  1) `set_connector(..., True)` clicks,
+  2) `state["sent"]` from Bridge's toolbar check,
+  3) `session.ticket` (`lookupOnly=True`) so long chats whose ticket message
+     is scrolled out of the DOM are still recognized automatically, and
+  4) persistent `%LOCALAPPDATA%\\GeminiBridge\\gb-xqm-bound-chats.json`.
+- Checks `desktop_connector._Editor(hwnd).blank()` so Quill's localized empty
+  placeholder text (e.g. `"接着提问\\n"`) is treated as empty `""`.
+- Calls `desktop_connector.set_connector(hwnd, name, True)` to insert the real
+  `@Gemini Bridge` mention chip cleanly, with a cooldown and clear-suppression.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from gb_core import DEFAULT_PREFILL_TEXT, AutoPrefillPolicy
@@ -26,12 +33,70 @@ _STATE_PATCH_ATTR = "_gb_xqm_autoprefill_wrapped"
 _ORIG_STATE_ATTR = "_gb_xqm_orig_connector_state"
 _ORIG_SET_ATTR = "_gb_xqm_orig_set_connector"
 _PREFILL_COOLDOWN_SECONDS = 1.5
+_LOOKUP_CACHE_TTL_SECONDS = 15.0
 
 _POLICY = AutoPrefillPolicy(enabled=True, prefill_text=DEFAULT_PREFILL_TEXT)
 _OVERRIDE: bool | None = None
 _META_LOCK = threading.Lock()
 _LAST_ACTIVE_TEXT: dict[str, str] = {}
 _LAST_PREFILL_AT: dict[str, float] = {}
+_LOOKUP_CHECKED_AT: dict[str, float] = {}
+_PERSISTED_PATHS: set[str] = set()
+_STORE_LOADED = False
+
+
+def _bound_store_path() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(local_app) / "GeminiBridge" / "gb-xqm-bound-chats.json"
+
+
+def _load_bound_store() -> None:
+    global _STORE_LOADED
+    with _META_LOCK:
+        if _STORE_LOADED:
+            return
+        _STORE_LOADED = True
+        path = _bound_store_path()
+        try:
+            if not path.is_file():
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+            items = data.get("boundPaths") if isinstance(data, dict) else []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str) and item.startswith("/app/"):
+                        _PERSISTED_PATHS.add(item)
+                        _POLICY.bind_chat(item)
+        except Exception:
+            log.debug("Failed loading bound chats store", exc_info=True)
+
+
+def _save_bound_store_locked() -> None:
+    path = _bound_store_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"boundPaths": sorted(_PERSISTED_PATHS)}
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        log.debug("Failed saving bound chats store", exc_info=True)
+
+
+def _bind_and_persist(chat_path: str) -> None:
+    _POLICY.bind_chat(chat_path)
+    with _META_LOCK:
+        if chat_path not in _PERSISTED_PATHS:
+            _PERSISTED_PATHS.add(chat_path)
+            _save_bound_store_locked()
+
+
+def _unbind_and_persist(chat_path: str) -> None:
+    _POLICY.unbind_chat(chat_path)
+    with _META_LOCK:
+        if chat_path in _PERSISTED_PATHS:
+            _PERSISTED_PATHS.discard(chat_path)
+            _save_bound_store_locked()
 
 
 def autoprefill_enabled() -> bool:
@@ -48,18 +113,14 @@ def set_autoprefill_override(enabled: bool | None) -> None:
 
 
 def autoprefill_status() -> dict[str, Any]:
+    _load_bound_store()
     snap = _POLICY.snapshot()
     snap["enabled"] = autoprefill_enabled()
     return snap
 
 
 def _infer_send_transition(path: str, current_text: str, active: bool) -> bool:
-    """Return True if an active bound input appears to have been sent (not cleared).
-
-    When the user sends a message with `@Gemini Bridge <prompt>`, the editor text
-    jumps from longer-than-just-tag to empty. When the user backspaces just the
-    prefilled tag, the previous text only contained the tag itself.
-    """
+    """Return True if an active bound input appears to have been sent (not cleared)."""
     tag = DEFAULT_PREFILL_TEXT.strip()
     stripped = (current_text or "").strip()
     with _META_LOCK:
@@ -96,8 +157,35 @@ def _can_attempt_prefill(path: str, now: float | None = None) -> bool:
         return True
 
 
+def _lookup_bound_ticket(host: Any, cid: str | None, chat_path: str) -> bool:
+    """Ask Bridge's local API (lookupOnly) if `chat_path` already has a session ticket."""
+    if not cid or host is None:
+        return False
+    now = time.monotonic()
+    with _META_LOCK:
+        last = _LOOKUP_CHECKED_AT.get(chat_path, 0.0)
+        if now - last < _LOOKUP_CACHE_TTL_SECONDS:
+            return False
+        _LOOKUP_CHECKED_AT[chat_path] = now
+    try:
+        reply = host.api.dispatch(
+            {
+                "v": 1,
+                "op": "session.ticket",
+                "cid": cid,
+                "path": chat_path,
+                "lookupOnly": True,
+            }
+        )
+        token = (reply or {}).get("data", {}).get("sessionToken")
+        return bool(token)
+    except Exception:
+        return False
+
+
 def install_autoprefill_patch() -> bool:
     """Idempotently hook `ToolbarApi.connector_state` and `ToolbarApi.set_connector`."""
+    _load_bound_store()
     if os.name != "nt":
         return False
     try:
@@ -129,9 +217,9 @@ def install_autoprefill_patch() -> bool:
             path = str((state or {}).get("chatPath") or "")
             if _is_chat_path(path):
                 if active is True and state.get("active"):
-                    _POLICY.bind_chat(path)
+                    _bind_and_persist(path)
                 elif active is False:
-                    _POLICY.unbind_chat(path)
+                    _unbind_and_persist(path)
         except Exception:
             log.debug("auto-prefill set_connector hook error", exc_info=True)
         return state
@@ -144,8 +232,12 @@ def install_autoprefill_patch() -> bool:
             path = str(state.get("chatPath") or "")
             if not _is_chat_path(path):
                 return state
+
             if state.get("sent"):
-                _POLICY.bind_chat(path)
+                _bind_and_persist(path)
+            elif not _POLICY.is_bound(path) and _lookup_bound_ticket(getattr(self, "_host", None), cid, path):
+                _bind_and_persist(path)
+
             if not autoprefill_enabled() or not _POLICY.is_bound(path):
                 return state
             if not state.get("available"):
